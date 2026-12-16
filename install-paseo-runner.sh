@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
 # Ubuntu 26.04 LTS, fresh dedicated VM. Run with sudo from an interactive SSH terminal.
-# Usage: sudo bash install-paseo-runner.sh relay.example.com:443 [Paseo version or npm tag]
+# Usage: sudo bash install-paseo-runner.sh [--resume] relay.example.com:443 [Paseo version or npm tag]
 set -euo pipefail
 
 RUNNER=paseo
 RUNNER_HOME=/home/paseo
+RESUME=false
+if [[ "${1:-}" == --resume ]]; then
+  RESUME=true
+  shift
+fi
 RELAY=${1:-}
-VERSION=${2:-latest}
+PASEO_NPM_VERSION=${2:-latest}
 
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
-  echo "Usage: sudo bash $0 relay.example.com:443 [Paseo version or npm tag]"
+  echo "Usage: sudo bash $0 [--resume] relay.example.com:443 [Paseo version or npm tag]"
   exit 0
 fi
 if [[ $# -lt 1 || $# -gt 2 || ! "$RELAY" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}$ ]]; then
-  echo "Usage: sudo bash $0 relay.example.com:443 [Paseo version or npm tag]" >&2
+  echo "Usage: sudo bash $0 [--resume] relay.example.com:443 [Paseo version or npm tag]" >&2
   exit 2
 fi
 relay_port=${RELAY##*:}
@@ -27,12 +32,25 @@ fi
 if [[ ! -t 0 || ! -t 1 ]]; then
   echo "Run from an interactive SSH terminal; Paseo needs to prompt for its password." >&2; exit 1
 fi
-. /etc/os-release
-if [[ "${ID:-}" != ubuntu || "${VERSION_ID:-}" != 26.04 ]]; then
+# /etc/os-release defines VERSION, so keep its variables out of installer scope.
+if ! ( . /etc/os-release && [[ "${ID:-}" == ubuntu && "${VERSION_ID:-}" == 26.04 ]] ); then
   echo "This script targets Ubuntu 26.04 LTS." >&2; exit 1
 fi
-if id "$RUNNER" >/dev/null 2>&1 || [[ -e "$RUNNER_HOME" || -L "$RUNNER_HOME" ]]; then
-  echo "The paseo account/home already exists. Refusing to overwrite an existing runner." >&2; exit 1
+if [[ $RESUME == true ]]; then
+  # Only reuse an explicitly selected, dedicated, unprivileged account.
+  if ! id "$RUNNER" >/dev/null 2>&1 ||
+     [[ ! -d "$RUNNER_HOME" || -L "$RUNNER_HOME" ]] ||
+     [[ "$(getent passwd "$RUNNER" | cut -d: -f6-7)" != "$RUNNER_HOME:/bin/bash" ]] ||
+     [[ "$(id -gn "$RUNNER")" != "$RUNNER" ]] ||
+     [[ "$(id -G "$RUNNER")" != "$(id -g "$RUNNER")" ]] ||
+     [[ "$(id -u "$RUNNER")" -lt 1000 ]] ||
+     [[ "$(stat -c %u "$RUNNER_HOME")" != "$(id -u "$RUNNER")" ]]; then
+    echo "Resume requires the original dedicated, unprivileged paseo account." >&2; exit 1
+  fi
+else
+  if id "$RUNNER" >/dev/null 2>&1 || [[ -e "$RUNNER_HOME" || -L "$RUNNER_HOME" ]]; then
+    echo "The paseo account/home already exists. For an interrupted installation only, use --resume." >&2; exit 1
+  fi
 fi
 
 export DEBIAN_FRONTEND=noninteractive
@@ -49,8 +67,10 @@ gh --version
 glab --version
 
 # Regular user, locked OS password; no sudo/docker group, no SSH credentials.
-useradd --create-home --user-group --home-dir "$RUNNER_HOME" --shell /bin/bash "$RUNNER"
-chmod 0700 "$RUNNER_HOME"
+if [[ $RESUME == false ]]; then
+  useradd --create-home --user-group --home-dir "$RUNNER_HOME" --shell /bin/bash "$RUNNER"
+  chmod 0700 "$RUNNER_HOME"
+fi
 RUNNER_UID=$(id -u "$RUNNER")
 RUNTIME_DIR=/run/user/$RUNNER_UID
 
@@ -75,24 +95,34 @@ as_runner() {
     "$@"
 }
 
-as_runner bash -s -- "$VERSION" "$RELAY" <<'USER_SETUP'
+if as_runner systemctl --user is-active --quiet paseo.service; then
+  echo "Paseo is already running. Use the normal maintenance instructions instead of provisioning." >&2
+  exit 1
+fi
+
+echo "Installing Paseo CLI npm version/tag: $PASEO_NPM_VERSION"
+as_runner bash -s -- "$PASEO_NPM_VERSION" "$RELAY" <<'USER_SETUP'
 set -euo pipefail
 umask 077
 cd "$HOME"
 mkdir -p "$HOME/.local/bin" "$HOME/Projects" "$HOME/.paseo" "$HOME/.config/systemd/user"
 
-cat >> "$HOME/.profile" <<'PROFILE'
+if ! grep -Fxq '# Paseo runner tools and user services' "$HOME/.profile" 2>/dev/null; then
+  cat >> "$HOME/.profile" <<'PROFILE'
 
 # Paseo runner tools and user services
 export PATH="$HOME/.local/bin:$HOME/go/bin:$HOME/.cargo/bin:$PATH"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 PROFILE
+fi
 
 npm config set prefix "$HOME/.local"
 npm install --global --engine-strict "@getpaseo/cli@$1"
 
-cat > "$HOME/.paseo/config.json" <<CONFIG
+# Preserve any config from an interrupted install, but refuse unexpected settings.
+if [[ ! -e "$HOME/.paseo/config.json" ]]; then
+  cat > "$HOME/.paseo/config.json" <<CONFIG
 {
   "\$schema": "https://paseo.sh/schemas/paseo.config.v1.json",
   "version": 1,
@@ -109,8 +139,22 @@ cat > "$HOME/.paseo/config.json" <<CONFIG
   }
 }
 CONFIG
+fi
+node -e '
+  const d = require(process.env.HOME + "/.paseo/config.json").daemon;
+  const r = d?.relay;
+  if (d?.listen !== "127.0.0.1:6767" || !r?.enabled ||
+      r.endpoint !== process.argv[1] || r.publicEndpoint !== process.argv[1] ||
+      r.useTls !== true || r.publicUseTls !== true || r.requireProtectedSecurity !== true) {
+    console.error("Existing Paseo configuration does not match this installer; refusing to alter it.");
+    process.exit(1);
+  }
+' "$2"
 
-cat > "$HOME/.config/systemd/user/paseo.service" <<'UNIT'
+unit_path="$HOME/.config/systemd/user/paseo.service"
+unit_candidate=$(mktemp)
+trap 'rm -f -- "$unit_candidate"' EXIT
+cat > "$unit_candidate" <<'UNIT'
 [Unit]
 Description=Paseo agent runner
 
@@ -128,13 +172,29 @@ UMask=0077
 [Install]
 WantedBy=default.target
 UNIT
+if [[ -e "$unit_path" ]]; then
+  if ! cmp -s "$unit_candidate" "$unit_path"; then
+    echo "Existing Paseo systemd unit is different; refusing to overwrite it." >&2
+    exit 1
+  fi
+else
+  install -m 0600 "$unit_candidate" "$unit_path"
+fi
 USER_SETUP
 
 # Never start an externally reachable relay-enabled daemon without its password.
-echo
-echo "Set a unique password for this Paseo daemon (not the Linux login):"
-as_runner "$RUNNER_HOME/.local/bin/paseo" daemon set-password < /dev/tty
-as_runner node -e 'const p=require(process.env.HOME+"/.paseo/config.json").daemon?.auth?.password; if(typeof p!=="string"||!p.startsWith("$2")){console.error("No bcrypt password saved; refusing to start.");process.exit(1)}'
+has_daemon_password() {
+  as_runner node -e 'const p=require(process.env.HOME+"/.paseo/config.json").daemon?.auth?.password; if(typeof p!=="string"||!p.startsWith("$2")) process.exit(1)'
+}
+if ! has_daemon_password; then
+  echo
+  echo "Set a unique password for this Paseo daemon (not the Linux login):"
+  as_runner "$RUNNER_HOME/.local/bin/paseo" daemon set-password < /dev/tty
+fi
+if ! has_daemon_password; then
+  echo "No bcrypt password saved; refusing to start." >&2
+  exit 1
+fi
 as_runner systemctl --user daemon-reload
 as_runner systemctl --user enable --now paseo.service
 
