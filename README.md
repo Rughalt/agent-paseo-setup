@@ -21,7 +21,20 @@ sudo bash install-paseo-runner.sh relay.example.com:443 0.21.4
 
 The version above is an example, not a recommended minimum. The script is intended
 for fresh VMs with Ubuntu's standard APT repositories (including universe). It
-refuses to overwrite an existing `paseo` account.
+refuses to reuse an existing `paseo` account by default.
+
+### Resume an interrupted install
+
+Download the current script again, then run:
+
+```bash
+sudo bash install-paseo-runner.sh --resume relay.example.com:443
+```
+
+This reuses the original unprivileged user, rechecks the packages, and
+preserves the existing daemon configuration, password and matching service
+unit. It refuses to modify a different config or unit, a privileged user,
+or a running Paseo service. This is not a general upgrade command.
 
 During installation you set a unique **daemon** password (stored by Paseo as a
 bcrypt hash). The script does not add the user to `sudo` or `docker`, nor does
@@ -109,5 +122,5 @@ review Hub permissions and trust the trigger configuration.
 
 ## Validation
 
-Shell syntax checks only; end-to-end provisioning on an Ubuntu 26.04 VM has
-not been verified.
+Shell syntax checks and isolated, mocked configuration/resume tests; complete
+provisioning on an Ubuntu 26.04 VM has not been verified.
