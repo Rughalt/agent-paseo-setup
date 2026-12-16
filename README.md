@@ -89,6 +89,25 @@ Provider CLIs, credentials, Shiori skills and Lerd remain independently
 managed, so updating or authenticating them never requires the VM installer
 to run again.
 
+## Imp shell experience
+
+Install the red/pink/orange Oh My Posh theme and the Paseo-Imps login banner
+as the unprivileged runner user (no sudo inside that account):
+
+```bash
+sudo -iu paseo
+curl -fsSLO https://raw.githubusercontent.com/Rughalt/agent-paseo-setup/main/setup-imp-shell.sh
+bash setup-imp-shell.sh
+exec bash -l
+```
+
+The script uses the official Oh My Posh installer only if needed, stores the
+theme locally in `~/.config/ohmyposh/paseo-imp.omp.json`, and adds one guarded
+interactive Bash hook. It preserves a backup of an existing Bash configuration
+and backs up a customized theme before replacing it. The banner is silent in
+non-interactive shells. Configure a Nerd Font in your client terminal if
+needed for full symbol coverage.
+
 ## Maintenance
 
 ```bash
